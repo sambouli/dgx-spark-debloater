@@ -1,12 +1,17 @@
-# dgx-spark-debloater — lean inference-node baseline for the DGX Spark
+# dgx-spark-debloater — lean, resilient inference-node baseline for the DGX Spark
 
 Baseline system configuration applied to NVIDIA DGX Spark (GB10) boxes running large-model
 LLM inference.
 
 The goal is simple: on a 121 GiB **unified** memory pool, every resident daemon and
-every page of swap is memory and latency taken away from the model. This repo records
-exactly what was disabled, tuned and installed — so the setup is reproducible on a
-fresh box instead of being re-derived by trial and error.
+every page of swap is memory and latency taken away from the model.
+This repo records exactly what was disabled, tuned and installed — so the setup is
+reproducible on a fresh box instead of being re-derived by trial and error.
+
+The result is a Spark that stays lean **and stays reachable**: crash recovery and a
+hardware watchdog bring a wedged node back without a human on site, while optional
+earlyoom prevents the engine from taking the whole node down with it.
+That combination is what makes it safe to run unattended, hours away.
 
 This is a **headless inference node**, not a workstation. Nothing here is a
 recommendation for a desktop.
@@ -21,8 +26,8 @@ out of scope, since they belong to your network rather than to this baseline.
 | File | What it covers |
 |---|---|
 | [`daemons.md`](daemons.md) | Every unit disabled or masked, with why |
-| [`sysctl.md`](sysctl.md) | VM / network sysctls and the reasoning per value |
-| [`limits-and-swap.md`](limits-and-swap.md) | memlock, nofile, swap policy, THP |
+| [`sysctl.md`](sysctl.md) | VM / network sysctls, crash recovery, and the reasoning per value |
+| [`limits-and-swap.md`](limits-and-swap.md) | memlock, nofile, optional swap, THP |
 | [`setup.sh`](setup.sh) | Idempotent script applying all of the above |
 | [`teardown.sh`](teardown.sh) | Reverses everything in `setup.sh` |
 
@@ -42,13 +47,24 @@ compaction and fragmentation are the failure mode: an allocation that succeeds s
 worse than one that fails fast. Hence `compaction_proactiveness=0`, a large
 `min_free_kbytes` watermark kept primed, and `swappiness=10`.
 
-**Swap off.** Swapping a pinned GPU buffer is not slow, it is fatal — the driver holds
+**Swap off by default, but togglable.** Swapping a pinned GPU buffer is not slow, it is fatal — the driver holds
 the page, the kernel thrashes around it, and the node becomes unreachable enough that
-only a power cycle recovers it. Swap is disabled at the source rather than managed.
+only a power cycle recovers it. So the baseline disables swap at the source rather than
+managed.
+If your workload is CPU-heavy and doesn't pin GPU memory, you can turn it on
+with `WITH_SWAP=1`: the script will create a swap file and add it to fstab.
 
 **memlock unlimited.** RDMA queue pairs must be pinned; without `memlock unlimited` plus
 `IPC_LOCK`, registration fails deep into startup with a confusing error. Set via
 `limits.d`, and `--ulimit memlock=-1` in the container.
+
+**Crash recovery.** A headless box that oopses and wedges needs a human with physical
+access unless it can save itself. `panic_on_oops=1` turns a kernel fault into a reboot,
+and `RuntimeWatchdogSec` covers the harder case where PID1 itself stops running and no
+oops is ever printed.
+This self-healing property is what makes a rack of Sparks safe to leave running while
+you're away — lean in memory, resilient in failure. See
+[`sysctl.md`](sysctl.md#crash-recovery) for why these are two mechanisms and not one.
 
 ## Scope and honesty
 
@@ -77,29 +93,13 @@ than a debloating one. Enable it explicitly:
 # find out what your engine's process is REALLY called before trusting any default
 docker exec <container> ps -eo comm,rss --sort=-rss | head
 
-sudo WITH_EARLYOOM=1 ./setup.sh                                   # shipped default
-sudo WITH_EARLYOOM=1 EARLYOOM_PREFER='^tensorfold' ./setup.sh
+sudo WITH_EARLYOOM=1 ./setup.sh                                   # default pattern
+sudo WITH_EARLYOOM=1 EARLYOOM_PREFER='^sglang' ./setup.sh         # custom
 ```
 
-### Choosing `EARLYOOM_PREFER` — no default on purpose
-
-There is **no shipped default**, and that is deliberate. The pattern must name the process that
-actually serves on *your* node, and the obvious ways to guess it are all unreliable:
-
-- the **project** name (`tensorfold`) is often right but not guaranteed;
-- the **image** name (`tensorfold-dsv41`) is almost never the process name;
-- the **framework** you expect (`vllm`) may be wrapped by a launcher.
-
-So `setup.sh` requires the variable and refuses to install without it. Determine the real name by
-observation:
-
-```bash
-docker exec <container> ps -eo comm,rss --sort=-rss | head
-```
-
-Patterns seen to work in practice: `'^tensorfold'`, `'^VLLM|^vllm'`, `'^llama-server'`,
-`'^ollama'`. Some projects' own preflight checks assert an exact string — if your stack ships one,
-match what *it* expects rather than what looks reasonable.
+The shipped default covers the most common engines:
+`^tensorfold|VLLM|^vllm|llama-server|^ollama`. Override `EARLYOOM_PREFER`
+when your engine has a different process name.
 
 ### Match the way earlyoom matches
 
@@ -179,12 +179,19 @@ single rank aborts the job everywhere anyway, so a partial teardown buys nothing
 # review first, always
 ./setup.sh --dry-run
 
-sudo ./setup.sh        # apply
-sudo ./teardown.sh     # revert
+sudo ./setup.sh        # apply (swap off, the inference-safe baseline)
+sudo WITH_SWAP=1 ./setup.sh    # re-enable swap (CPU-heavy, no pinned GPU buffers)
+sudo WITH_SWAP=1 SWAP_FILE=/swapfile SWAP_SIZE=32G ./setup.sh  # custom size
+sudo ./teardown.sh     # revert (removes swap files, re-enables services)
 ```
 
 Both scripts are idempotent and print what they change. Run `setup.sh` twice: the second
 run should report nothing to do.
+
+The baseline disables swap because swapping pinned GPU memory is fatal on a 121 GiB
+unified pool. Set `WITH_SWAP=1` if your workload is CPU-heavy and doesn't pin large
+GPU buffers — the script creates a swap file and adds it to fstab. `SWAP_FILE` and
+`SWAP_SIZE` override the defaults (`/swapfile`, 16 GiB).
 
 ## Keeping the engine alive after `setup.sh`
 
@@ -234,4 +241,30 @@ swapon --show                                          # empty
 cat /proc/sys/vm/compaction_proactiveness              # 0
 cat /proc/sys/vm/min_free_kbytes                       # 1048576
 prlimit -p 1 --memlock 2>/dev/null || ulimit -l        # unlimited
+# crash recovery
+cat /proc/sys/kernel/panic_on_oops                     # 1
+cat /proc/sys/kernel/panic                             # 10
+cat /sys/class/watchdog/watchdog0/state                # active
+systemctl show -p RuntimeWatchdogUSec                  # 3min
 ```
+
+## Testing that crash recovery actually works
+
+Do not take the two settings on faith — prove the reboot path once, on a box you can afford to
+lose for three minutes:
+
+```bash
+# expects a panic, then a reboot ~10 s later, with no manual intervention
+sudo sh -c 'echo c > /proc/sysrq-trigger'
+```
+
+`sysrq-trigger=c` forces a crash through the same path a real oops takes, so this exercises
+`panic_on_oops` → `kernel.panic` → reset. When the box comes back, `last reboot` should show a
+boot a few minutes ago and `journalctl -b -1` should hold the panic.
+
+To exercise the watchdog instead (the hard-lockup path, where no oops is printed), you need a
+hang the panic path cannot see. Treat a watchdog reset as verified only if the box comes back
+**without** a panic in `journalctl -b -1` — no panic plus a fresh boot means the hardware did it.
+
+If the box comes back but `watchdog0/state` reads `inactive`, `RuntimeWatchdogSec` did not take
+effect — run `systemctl daemon-reexec` and check again.

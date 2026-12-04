@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Reverse the DGX Spark inference-node baseline applied by setup.sh.
+# Reverses the DGX Spark inference-node baseline. Removes swap files and
+# returns to swap-off baseline. earlyoom, if installed, is disabled but not removed.
 #
 #   ./teardown.sh --dry-run
 #   sudo ./teardown.sh
@@ -57,7 +58,8 @@ done
 if [ "$DRY" = 0 ]; then systemctl daemon-reload; fi
 log "  NOTE: restoring the previous LimitMEMLOCK needs 'systemctl restart docker'"
 log "        (read at process start). Vendor override files were not modified."
-for f in /etc/sysctl.d/99-inference-node.conf /etc/security/limits.d/99-inference-node.conf; do
+for f in /etc/sysctl.d/99-inference-node.conf /etc/security/limits.d/99-inference-node.conf \
+         /etc/sysctl.d/60-panic.conf /etc/systemd/system.conf.d/zz-inference-node-watchdog.conf; do
   if [ -f "$f" ]; then
     log "  rm $f"
     run rm -f "$f"
@@ -65,11 +67,29 @@ for f in /etc/sysctl.d/99-inference-node.conf /etc/security/limits.d/99-inferenc
 done
 run sysctl --system
 
+log "== crash recovery =="
+# Removing the drop-in is not enough: RuntimeWatchdogSec is already live in PID1.
+# Re-exec restores the stock 'off' without stopping any service.
+if [ ! -f /etc/systemd/system.conf.d/zz-inference-node-watchdog.conf ]; then
+  log "  watchdog drop-in gone; re-executing systemd to stop petting /dev/watchdog0"
+  run systemctl daemon-reexec
+fi
+log "  NOTE: kernel.panic/panic_on_oops return to the distro default on 'sysctl --system'."
+log "        That default is 0 on some images -- an oops will wedge the box again."
+
 log "== swap =="
-if grep -qE '^#[[:space:]]*/swap\.img' /etc/fstab 2>/dev/null; then
-  log "  NOTE: /etc/fstab swap entries were commented out by setup.sh."
-  log "        Restore from /etc/fstab.bak.<timestamp>, or uncomment manually:"
-  grep -nE '^#[[:space:]]*/swap\.img' /etc/fstab | sed 's/^/          /'
+# Revert to baseline: remove any swap files created by setup.sh and disable.
+for f in /swap.img /swapfile; do
+  [ -f "$f" ] || continue
+  run swapoff "$f"
+  run rm -f "$f"
+  log "  removed $f"
+done
+run swapoff -a 2>/dev/null || true
+# Uncomment fstab swap entries if they were commented by setup.sh
+if grep -qE '^#[[:space:]]*/swap' /etc/fstab 2>/dev/null; then
+  log "  NOTE: commented swap entries in /etc/fstab — baseline disables swap."
+  log "        Uncomment or use WITH_SWAP=1 ./setup.sh to re-enable."
 fi
 
 log "== optional feature: earlyoom =="

@@ -85,10 +85,72 @@ settings or already correct:
 | `kernel.kptr_restrict` | 1 | Address-hiding, keep |
 | `kernel.yama.ptrace_scope` | 1 | Keep unless your debugger needs cross-process attach |
 | `kernel.sysrq` | 176 | **Keep.** On a box prone to hard freezes, SysRq is how you get a crash dump instead of holding the power button |
-| `kernel.panic` / `kernel.panic_on_oops` | 10 / 1 | Auto-reboot on panic — right answer for a headless node |
+| `kernel.panic` / `kernel.panic_on_oops` | 10 / 1 | Auto-reboot on panic — right answer for a headless node. See "Crash recovery" below |
+| `kernel.hung_task_panic` / `hung_task_timeout_secs` | 0 / 600 | Warn only, never panic: a D-state task is normal while weights stream in |
 | `net.ipv4.*.rp_filter` | 2 (loose) | Do **not** set strict mode: asymmetric RoCE/multi-interface routing gets dropped |
 | `net.core.default_qdisc` | fq_codel | Leave alone; do not swap in BBR blindly on an RDMA-adjacent host |
 | `net.ipv4.*.arp_ignore` / `arp_announce` | 1 / 2 | Platform-provided, tuned for multi-homed hosts |
+
+## Crash recovery
+
+Written as `/etc/sysctl.d/60-panic.conf` plus a PID1 drop-in. These are **not** performance
+tuning — they are the difference between a node that recovers on its own and one that needs a
+human with physical access.
+
+```conf
+# /etc/sysctl.d/60-panic.conf
+kernel.panic = 10
+kernel.panic_on_oops = 1
+kernel.hung_task_panic = 0
+kernel.hung_task_timeout_secs = 600
+```
+
+```ini
+# /etc/systemd/system.conf.d/zz-inference-node-watchdog.conf
+[Manager]
+RuntimeWatchdogSec=180s
+```
+
+Two mechanisms, because they cover **different** failures. Writing one and calling it done is a
+silent hole:
+
+| Failure | Covered by | Why the other one misses it |
+|---|---|---|
+| Kernel oops (bad dereference, data abort, `BUG()` in a module) | `panic_on_oops=1` → panic → reboot after 10 s | The panic path never runs, so nothing pets the watchdog |
+| Hard lockup (PID1 descheduled, IRQs off, no oops ever printed) | `RuntimeWatchdogSec` → SoC watchdog resets | No panic is ever raised, so `panic_on_oops` is never consulted |
+
+**Why `panic_on_oops` matters more than it looks.** The stock value on some images is `0`. A
+fault then only kills the offending task, and the box goes on to die *slowly*: RCU stalls, no
+sshd, no console output after the oops. Measured on a GB10 where an out-of-tree vendor module
+dereferenced a bad pointer — the node was unreachable for **11 minutes** and had to be power
+cycled, losing everything resident. It also cost the running job twice: once to the fault, once
+to the manual reset.
+
+**Why the watchdog is separate.** `RuntimeWatchdogSec=180s` makes systemd pet `/dev/watchdog0`
+(the `sbsa_gwdt` SoC watchdog) every 90 s. A true hard lockup prints nothing at all, so there is
+no oops to panic on — only the hardware can break that state.
+
+**`hung_task_panic = 0` on purpose.** A task in `D` state for minutes is completely normal while
+tens of GiB of weights stream from NVMe, or while an RDMA peer is being waited on. Panicking on
+that would reboot a *healthy* node mid-load. The timeout is kept at 600 s so a genuine hang is
+still reported in `dmesg`, just not acted on.
+
+**Verifying:**
+
+```bash
+sysctl kernel.panic kernel.panic_on_oops kernel.hung_task_panic
+systemctl show -p RuntimeWatchdogUSec        # 3min
+cat /sys/class/watchdog/watchdog0/state      # active
+cat /sys/class/watchdog/watchdog0/timeout    # 180
+```
+
+`RuntimeWatchdogSec` is a PID1 property: `systemctl daemon-reload` does **not** re-apply it.
+Use `systemctl daemon-reexec`, which re-executes PID1 in place and leaves every running service
+untouched. A reboot does the same thing.
+
+**Do not** add `softlockup_panic=1`. A soft lockup on this hardware is frequently a long
+uninterruptible stall in the GPU driver rather than a real hang, and panicking on it converts a
+slow request into a full node reset.
 
 ## Things people try that hurt here
 

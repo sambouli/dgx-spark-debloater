@@ -12,8 +12,9 @@ set -uo pipefail
 DRY=0
 [ "${1:-}" = "--dry-run" ] && DRY=1
 
-# Optional, OFF BY DEFAULT. OOM policy kills processes and the right victim
-# depends entirely on what you run, so it is not part of the baseline.
+# Opt-in OOM policy. When enabled, a default pattern covers the common engines
+# (tensorfold, vLLM, llama-server, Ollama) so WITH_EARLYOOM=1 works out of the
+# box. Override EARLYOOM_PREFER for a custom engine.
 #
 # EARLYOOM_PREFER is a full ERE passed straight to --prefer.
 #
@@ -30,7 +31,13 @@ DRY=0
 # '^ollama'. An unmatched pattern silently degrades earlyoom to kill-the-largest,
 # which is why this script verifies the pattern against live processes below.
 WITH_EARLYOOM="${WITH_EARLYOOM:-0}"
-EARLYOOM_PREFER="${EARLYOOM_PREFER:-}"
+EARLYOOM_PREFER="${EARLYOOM_PREFER:-^tensorfold|VLLM|^vllm|llama-server|^ollama}"
+# The baseline disables swap by default (pinned GPU memory + swap = fatal thrash
+# on a 121 GiB unified pool). Set WITH_SWAP=1 to re-enable swap as a swap file.
+# Useful for CPU-heavy workloads that don't pin large GPU buffers.
+WITH_SWAP="${WITH_SWAP:-0}"
+SWAP_FILE="${SWAP_FILE:-/swapfile}"
+SWAP_SIZE="${SWAP_SIZE:-16G}"
 # earlyoom's -M is "<SIGTERM KiB>,<SIGKILL KiB>" of MemAvailable. The shipped
 # default (1 GiB / 512 MiB) assumes the engine leaves ~2 GiB of headroom. When it
 # does not, a single long prompt can drop the node under 1 GiB and take the
@@ -200,7 +207,7 @@ MASKED=(
 )
 
 # ---------------------------------------------------------------------------
-log "== 1/6  disabling units =="
+log "== 1/7  disabling units =="
 for u in "${DISABLED[@]}"; do
   state=$(systemctl is-enabled "$u" 2>&1 || true)
   # 'not-found' / 'bad' / 'error' mean the unit does not exist on this box
@@ -214,7 +221,7 @@ for u in "${DISABLED[@]}"; do
   esac
 done
 
-log "== 2/6  masking units =="
+log "== 2/7  masking units =="
 for u in "${MASKED[@]}"; do
   state=$(systemctl is-enabled "$u" 2>&1 || true)
   case "$state" in not-found|bad|error|unknown) continue ;; esac
@@ -223,7 +230,7 @@ for u in "${MASKED[@]}"; do
   run systemctl mask "$u"
 done
 
-log "== 3/6  headless boot target =="
+log "== 3/7  headless boot target =="
 cur=$(systemctl get-default)
 if [ "$cur" != "multi-user.target" ]; then
   log "  get-default: $cur -> multi-user.target"
@@ -233,25 +240,54 @@ else
   log "  already multi-user.target"
 fi
 
-log "== 4/6  swap off =="
-if [ -e /swap.img ]; then
-  log "  swapoff + remove /swap.img"
-  run swapoff -a
-  run rm -f /swap.img
+log "== 4/7  swap =="
+if [ "$WITH_SWAP" = "1" ]; then
+  # --- WITH_SWAP=1: opt in ---
+  log "  swap ON requested (WITH_SWAP=1)"
+  if [ ! -f "$SWAP_FILE" ]; then
+    log "  creating swap file $SWAP_FILE ($SWAP_SIZE)"
+    run fallocate -l "$SWAP_SIZE" "$SWAP_FILE"
+    run chmod 600 "$SWAP_FILE"
+    run mkswap "$SWAP_FILE"
+  fi
+  # Ensure swap entry is uncommented in fstab
+  if grep -qE "^#.*${SWAP_FILE}[[:space:]]swap" /etc/fstab 2>/dev/null; then
+    log "  uncommenting swap entry in fstab"
+    if [ "$DRY" = 0 ]; then
+      sed -i "s|^#\([^#]*${SWAP_FILE}[[:space:]]swap.*\)|\1|" /etc/fstab
+    fi
+  elif ! grep -qE "^[^#].*${SWAP_FILE}[[:space:]]swap" /etc/fstab 2>/dev/null; then
+    log "  adding swap entry to fstab"
+    if [ "$DRY" = 0 ]; then
+      echo "${SWAP_FILE} none swap sw 0 0" >> /etc/fstab
+    fi
+  fi
+  run swapon -a
 else
-  log "  no /swap.img"
-fi
-if grep -qE '^[^#].*[[:space:]]swap[[:space:]]' /etc/fstab; then
-  log "  commenting out active swap entries in /etc/fstab"
-  if [ "$DRY" = 0 ]; then
-    cp -a /etc/fstab "/etc/fstab.bak.$(date +%s)"
-    sed -i -E 's|^([^#].*[[:space:]]swap[[:space:]].*)|# \1|' /etc/fstab
+  # --- baseline: swap OFF ---
+  if [ -e /swap.img ]; then
+    log "  swapoff + remove /swap.img (default)"
+    run swapoff -a
+    run rm -f /swap.img
+  elif [ -e "$SWAP_FILE" ]; then
+    log "  swapoff + remove $SWAP_FILE (default)"
+    run swapoff -a
+    run rm -f "$SWAP_FILE"
   else
-    echo "  [dry] sed -i -E 's|^([^#].* swap .*)|# \\1|' /etc/fstab"
+    log "  no swap file found"
+  fi
+  if grep -qE '^[^#].*[[:space:]]swap[[:space:]]' /etc/fstab; then
+    log "  commenting out active swap entries in /etc/fstab"
+    if [ "$DRY" = 0 ]; then
+      cp -a /etc/fstab "/etc/fstab.bak.$(date +%s)"
+      sed -i -E 's|^([^#].*[[:space:]]swap[[:space:]].*)|# \1|' /etc/fstab
+    else
+      echo "  [dry] sed -i -E 's|^([^#].* swap .*)|# \\1|' /etc/fstab"
+    fi
   fi
 fi
 
-log "== 5/6  transparent huge pages: never =="
+log "== 5/7  transparent huge pages: never =="
 if [ -w /sys/kernel/mm/transparent_hugepage/enabled ]; then
   echo never > /sys/kernel/mm/transparent_hugepage/enabled
 fi
@@ -274,7 +310,7 @@ EOF
 fi
 log "  THP: $(cat /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null)"
 
-log "== 6/6  kernel tuning: sysctls + resource limits =="
+log "== 6/7  kernel tuning: sysctls + resource limits =="
 if [ ! -f /etc/sysctl.d/99-inference-node.conf ] || [ "$DRY" = 0 ]; then
   run tee /etc/sysctl.d/99-inference-node.conf >/dev/null <<'EOF'
 # Inference node: large pinned allocations, no background compaction churn.
@@ -367,29 +403,116 @@ if [ "$DRY" = 0 ]; then
 fi
 
 # ---------------------------------------------------------------------------
+log "== 7/7  crash recovery: reset instead of wedging =="
+# Two INDEPENDENT mechanisms. Writing only one of them leaves a real hole,
+# because they cover different failures -- the same class of mistake as
+# limits.d vs the systemd drop-in above.
+#
+#   panic_on_oops=1  A kernel fault (data abort, BUG, a bad dereference in an
+#                    out-of-tree module) becomes a panic, then reboots after
+#                    kernel.panic seconds. The stock value on several images is
+#                    0, which merely kills the offending task and leaves the box
+#                    to die slowly: RCU stalls, no sshd, no console, and only a
+#                    power cycle brings it back. Observed on a GB10 where a
+#                    vendor module took a bad pointer: the node was unreachable
+#                    for 11 minutes and lost everything that was resident.
+#
+#   RuntimeWatchdogSec  systemd pets the SoC watchdog (/dev/watchdog0, sbsa_gwdt
+#                    here) every half interval. If PID1 itself stops being
+#                    scheduled -- a genuine hard lockup, where no oops is ever
+#                    printed -- the hardware resets the box. panic_on_oops cannot
+#                    cover that case because the panic path never runs.
+#
+# Neither one saves your work. Both turn "unreachable until someone drives over
+# and holds the power button" into "back in ~3 minutes", which is the only thing
+# that matters on a headless node.
+if [ ! -f /etc/sysctl.d/60-panic.conf ] || [ "$DRY" = 0 ]; then
+  run tee /etc/sysctl.d/60-panic.conf >/dev/null <<'EOF'
+# Headless node: an oops must reboot the box, not leave it wedged.
+# See sysctl.md, "Crash recovery", for the reasoning per value.
+kernel.panic = 10
+kernel.panic_on_oops = 1
+# Do NOT panic on a hung task: a D-state task is normal while tens of GiB of
+# weights stream in, so this only decides when to WARN. Panicking here would
+# reboot a healthy node mid-load.
+kernel.hung_task_panic = 0
+kernel.hung_task_timeout_secs = 600
+EOF
+fi
+
+# /etc/systemd/system.conf.d uses the same last-writer-wins merge as any other
+# drop-in directory, so a zz- name is used deliberately: a vendor 50-*.conf must
+# not be able to override the watchdog back to off.
+if [ -e /dev/watchdog0 ]; then
+  # Capture this BEFORE writing the new drop-in, or the migration check below
+  # sees the file it just wrote and always skips.
+  wd_dropin=/etc/systemd/system.conf.d/zz-inference-node-watchdog.conf
+  wd_had_dropin=0; [ -f "$wd_dropin" ] && wd_had_dropin=1
+  if [ "$wd_had_dropin" = 0 ] || [ "$DRY" = 0 ]; then
+    log "    write $wd_dropin"
+    if [ "$DRY" = 0 ]; then
+      mkdir -p /etc/systemd/system.conf.d
+      cat > "$wd_dropin" <<'EOF'
+# Managed by dgx-spark-debloater. Pet the SoC watchdog; a locked-up box resets
+# itself instead of waiting for a human. See sysctl.md, "Crash recovery".
+[Manager]
+RuntimeWatchdogSec=180s
+EOF
+    else
+      echo "  [dry] write zz-inference-node-watchdog.conf (RuntimeWatchdogSec=180s)"
+    fi
+  fi
+  # Migrate an earlier name this repo used, so two drop-ins cannot disagree.
+  # Only remove it when it holds nothing but the [Manager] header and our key --
+  # anything else in there belongs to someone else.
+  legacy=/etc/systemd/system.conf.d/50-watchdog.conf
+  if [ -f "$legacy" ] && [ "$wd_had_dropin" = 0 ]; then
+    if [ "$(grep -cE '^[^#[:space:]]' "$legacy")" = "2" ] && grep -q '^RuntimeWatchdogSec' "$legacy"; then
+      log "    migrate $legacy -> zz-inference-node-watchdog.conf"
+      run rm -f "$legacy"
+    else
+      log "    NOTE: $legacy holds more than a lone RuntimeWatchdogSec; leaving it."
+    fi
+  fi
+else
+  log "  NOTE: no /dev/watchdog0 on this box -- no SoC watchdog to arm."
+  log "        panic_on_oops=1 still covers oopses; a hard lockup stays manual."
+fi
+
+if [ "$DRY" = 0 ]; then
+  sysctl --system >/dev/null 2>&1 || sysctl -p /etc/sysctl.d/60-panic.conf
+  # RuntimeWatchdogSec is a PID1 property: daemon-reload does not re-apply it,
+  # daemon-reexec does, and re-exec keeps every running service alive.
+  wd_state=$(cat /sys/class/watchdog/watchdog0/state 2>/dev/null)
+  if [ -e /dev/watchdog0 ] && [ "$wd_state" != "active" ]; then
+    log "    watchdog not armed yet, re-executing systemd"
+    systemctl daemon-reexec
+    sleep 1
+    wd_state=$(cat /sys/class/watchdog/watchdog0/state 2>/dev/null)
+  fi
+  log "  panic_on_oops=$(cat /proc/sys/kernel/panic_on_oops)  panic=$(cat /proc/sys/kernel/panic)"
+  if [ -e /dev/watchdog0 ]; then
+    if [ "$wd_state" = "active" ]; then
+      log "  watchdog: active, timeout $(cat /sys/class/watchdog/watchdog0/timeout 2>/dev/null)s"
+    else
+      log "  WARNING: watchdog is '${wd_state:-missing}', expected 'active'."
+      log "           Apply with: systemctl daemon-reexec   (or reboot)"
+    fi
+  fi
+fi
+
+# ---------------------------------------------------------------------------
 # Optional, OFF BY DEFAULT.
 #
 # OOM policy is deliberately excluded from the baseline: it kills processes, and
-# the correct victim depends on what you actually serve. Enabling it without a
-# --prefer pattern makes earlyoom fall back to killing the LARGEST process, which
-# is strictly worse than leaving it alone -- you lose the kernel's predictability
-# and keep the surprise. So this refuses to install until you name your engine.
+# the correct victim depends on what you actually serve. A default pattern
+# covers the common engines (tensorfold, vLLM, llama-server, Ollama) so
+# WITH_EARLYOOM=1 works without extra flags. Override EARLYOOM_PREFER when
+# your engine has a different process name.
 # ---------------------------------------------------------------------------
 if [ "$WITH_EARLYOOM" = "1" ]; then
   log "== optional: earlyoom (WITH_EARLYOOM=1) =="
-  if [ -z "$EARLYOOM_PREFER" ]; then
-    log "  ERROR: EARLYOOM_PREFER is required. There is no safe default:"
-    log "         it must name the process that actually serves on THIS node."
-    log ""
-    log "         Find the real name (comm truncates at 15 chars; image and"
-    log "         project names are NOT reliable indicators of argv0):"
-    log "           docker exec <container> ps -eo comm,rss --sort=-rss | head"
-    log ""
-    log "         Then re-run, e.g.:"
-    log "           sudo WITH_EARLYOOM=1 EARLYOOM_PREFER='^tensorfold' ./setup.sh"
-    log "           sudo WITH_EARLYOOM=1 EARLYOOM_PREFER='^VLLM|^vllm'  ./setup.sh"
-    exit 1
-  fi
+  log "  prefer pattern: $EARLYOOM_PREFER"
 
   # A pattern that matches nothing is worse than no earlyoom at all: it looks
   # like protection and silently degrades to kill-the-largest. This is the most
