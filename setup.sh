@@ -31,6 +31,12 @@ DRY=0
 # which is why this script verifies the pattern against live processes below.
 WITH_EARLYOOM="${WITH_EARLYOOM:-0}"
 EARLYOOM_PREFER="${EARLYOOM_PREFER:-}"
+# The baseline disables swap by default (pinned GPU memory + swap = fatal thrash
+# on a 121 GiB unified pool). Set WITH_SWAP=1 to re-enable swap as a swap file.
+# Useful for CPU-heavy workloads that don't pin large GPU buffers.
+WITH_SWAP="${WITH_SWAP:-0}"
+SWAP_FILE="${SWAP_FILE:-/swapfile}"
+SWAP_SIZE="${SWAP_SIZE:-16G}"
 # earlyoom's -M is "<SIGTERM KiB>,<SIGKILL KiB>" of MemAvailable. The shipped
 # default (1 GiB / 512 MiB) assumes the engine leaves ~2 GiB of headroom. When it
 # does not, a single long prompt can drop the node under 1 GiB and take the
@@ -233,21 +239,50 @@ else
   log "  already multi-user.target"
 fi
 
-log "== 4/7  swap off =="
-if [ -e /swap.img ]; then
-  log "  swapoff + remove /swap.img"
-  run swapoff -a
-  run rm -f /swap.img
+log "== 4/7  swap =="
+if [ "$WITH_SWAP" = "1" ]; then
+  # --- WITH_SWAP=1: opt in ---
+  log "  swap ON requested (WITH_SWAP=1)"
+  if [ ! -f "$SWAP_FILE" ]; then
+    log "  creating swap file $SWAP_FILE ($SWAP_SIZE)"
+    run fallocate -l "$SWAP_SIZE" "$SWAP_FILE"
+    run chmod 600 "$SWAP_FILE"
+    run mkswap "$SWAP_FILE"
+  fi
+  # Ensure swap entry is uncommented in fstab
+  if grep -qE "^#.*${SWAP_FILE}[[:space:]]swap" /etc/fstab 2>/dev/null; then
+    log "  uncommenting swap entry in fstab"
+    if [ "$DRY" = 0 ]; then
+      sed -i "s|^#\([^#]*${SWAP_FILE}[[:space:]]swap.*\)|\1|" /etc/fstab
+    fi
+  elif ! grep -qE "^[^#].*${SWAP_FILE}[[:space:]]swap" /etc/fstab 2>/dev/null; then
+    log "  adding swap entry to fstab"
+    if [ "$DRY" = 0 ]; then
+      echo "${SWAP_FILE} none swap sw 0 0" >> /etc/fstab
+    fi
+  fi
+  run swapon -a
 else
-  log "  no /swap.img"
-fi
-if grep -qE '^[^#].*[[:space:]]swap[[:space:]]' /etc/fstab; then
-  log "  commenting out active swap entries in /etc/fstab"
-  if [ "$DRY" = 0 ]; then
-    cp -a /etc/fstab "/etc/fstab.bak.$(date +%s)"
-    sed -i -E 's|^([^#].*[[:space:]]swap[[:space:]].*)|# \1|' /etc/fstab
+  # --- baseline: swap OFF ---
+  if [ -e /swap.img ]; then
+    log "  swapoff + remove /swap.img (default)"
+    run swapoff -a
+    run rm -f /swap.img
+  elif [ -e "$SWAP_FILE" ]; then
+    log "  swapoff + remove $SWAP_FILE (default)"
+    run swapoff -a
+    run rm -f "$SWAP_FILE"
   else
-    echo "  [dry] sed -i -E 's|^([^#].* swap .*)|# \\1|' /etc/fstab"
+    log "  no swap file found"
+  fi
+  if grep -qE '^[^#].*[[:space:]]swap[[:space:]]' /etc/fstab; then
+    log "  commenting out active swap entries in /etc/fstab"
+    if [ "$DRY" = 0 ]; then
+      cp -a /etc/fstab "/etc/fstab.bak.$(date +%s)"
+      sed -i -E 's|^([^#].*[[:space:]]swap[[:space:]].*)|# \1|' /etc/fstab
+    else
+      echo "  [dry] sed -i -E 's|^([^#].* swap .*)|# \\1|' /etc/fstab"
+    fi
   fi
 fi
 

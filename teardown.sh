@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Reverse the DGX Spark inference-node baseline applied by setup.sh.
+# Reverses the DGX Spark inference-node baseline. Removes swap files and
+# returns to swap-off baseline. earlyoom, if installed, is disabled but not removed.
 #
 #   ./teardown.sh --dry-run
 #   sudo ./teardown.sh
@@ -77,10 +78,18 @@ log "  NOTE: kernel.panic/panic_on_oops return to the distro default on 'sysctl 
 log "        That default is 0 on some images -- an oops will wedge the box again."
 
 log "== swap =="
-if grep -qE '^#[[:space:]]*/swap\.img' /etc/fstab 2>/dev/null; then
-  log "  NOTE: /etc/fstab swap entries were commented out by setup.sh."
-  log "        Restore from /etc/fstab.bak.<timestamp>, or uncomment manually:"
-  grep -nE '^#[[:space:]]*/swap\.img' /etc/fstab | sed 's/^/          /'
+# Revert to baseline: remove any swap files created by setup.sh and disable.
+for f in /swap.img /swapfile; do
+  [ -f "$f" ] || continue
+  run swapoff "$f"
+  run rm -f "$f"
+  log "  removed $f"
+done
+run swapoff -a 2>/dev/null || true
+# Uncomment fstab swap entries if they were commented by setup.sh
+if grep -qE '^#[[:space:]]*/swap' /etc/fstab 2>/dev/null; then
+  log "  NOTE: commented swap entries in /etc/fstab — baseline disables swap."
+  log "        Uncomment or use WITH_SWAP=1 ./setup.sh to re-enable."
 fi
 
 log "== optional feature: earlyoom =="

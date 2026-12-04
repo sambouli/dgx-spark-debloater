@@ -96,20 +96,31 @@ channel, plus shard files, plus RDMA completion eventfds. The default 1024 is fa
 produces `Too many open files` at a rank-count-dependent point, which makes it look like a
 topology bug.
 
-## Swap — off at the source
+## Swap — off at the source, but togglable
 
 On a unified-memory GB10 there is no meaningful swap target: RAM is the only memory, and it is
 already committed to the model. Swapping is not a slow path here, it is a fatal one. When the
 kernel tries to page out a buffer the GPU driver holds pinned, the node enters a state where
 SSH is unresponsive and only a power cycle recovers it.
 
-So swap is removed rather than managed:
+So the baseline disables swap at the source rather than managed:
 
 ```bash
 swapoff -a
 rm -f /swap.img
 sed -i -E 's|^([^#].*[[:space:]]swap[[:space:]].*)|# \1|' /etc/fstab
 ```
+
+For CPU-heavy workloads that don't pin large GPU buffers, swap can be re-enabled
+with `WITH_SWAP=1`:
+
+```bash
+sudo WITH_SWAP=1 ./setup.sh           # /swapfile, 16 GiB (defaults)
+sudo WITH_SWAP=1 SWAP_SIZE=32G ./setup.sh   # larger swap file
+sudo WITH_SWAP=1 SWAP_FILE=/mnt/ssd/swap SWAP_SIZE=32G ./setup.sh  # custom path
+```
+
+`teardown.sh` always returns to swap-off baseline (removes swap files, disables swap).
 
 Verify — empty output is the pass condition:
 
