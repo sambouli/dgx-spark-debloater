@@ -93,29 +93,13 @@ than a debloating one. Enable it explicitly:
 # find out what your engine's process is REALLY called before trusting any default
 docker exec <container> ps -eo comm,rss --sort=-rss | head
 
-sudo WITH_EARLYOOM=1 ./setup.sh                                   # shipped default
-sudo WITH_EARLYOOM=1 EARLYOOM_PREFER='^tensorfold' ./setup.sh
+sudo WITH_EARLYOOM=1 ./setup.sh                                   # default pattern
+sudo WITH_EARLYOOM=1 EARLYOOM_PREFER='^sglang' ./setup.sh         # custom
 ```
 
-### Choosing `EARLYOOM_PREFER` — no default on purpose
-
-There is **no shipped default**, and that is deliberate. The pattern must name the process that
-actually serves on *your* node, and the obvious ways to guess it are all unreliable:
-
-- the **project** name (`tensorfold`) is often right but not guaranteed;
-- the **image** name (`tensorfold-dsv41`) is almost never the process name;
-- the **framework** you expect (`vllm`) may be wrapped by a launcher.
-
-So `setup.sh` requires the variable and refuses to install without it. Determine the real name by
-observation:
-
-```bash
-docker exec <container> ps -eo comm,rss --sort=-rss | head
-```
-
-Patterns seen to work in practice: `'^tensorfold'`, `'^VLLM|^vllm'`, `'^llama-server'`,
-`'^ollama'`. Some projects' own preflight checks assert an exact string — if your stack ships one,
-match what *it* expects rather than what looks reasonable.
+The shipped default covers the most common engines:
+`^tensorfold|VLLM|^vllm|llama-server|^ollama`. Override `EARLYOOM_PREFER`
+when your engine has a different process name.
 
 ### Match the way earlyoom matches
 

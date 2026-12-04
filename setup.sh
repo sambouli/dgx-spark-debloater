@@ -12,8 +12,9 @@ set -uo pipefail
 DRY=0
 [ "${1:-}" = "--dry-run" ] && DRY=1
 
-# Optional, OFF BY DEFAULT. OOM policy kills processes and the right victim
-# depends entirely on what you run, so it is not part of the baseline.
+# Opt-in OOM policy. When enabled, a default pattern covers the common engines
+# (tensorfold, vLLM, llama-server, Ollama) so WITH_EARLYOOM=1 works out of the
+# box. Override EARLYOOM_PREFER for a custom engine.
 #
 # EARLYOOM_PREFER is a full ERE passed straight to --prefer.
 #
@@ -30,7 +31,7 @@ DRY=0
 # '^ollama'. An unmatched pattern silently degrades earlyoom to kill-the-largest,
 # which is why this script verifies the pattern against live processes below.
 WITH_EARLYOOM="${WITH_EARLYOOM:-0}"
-EARLYOOM_PREFER="${EARLYOOM_PREFER:-}"
+EARLYOOM_PREFER="${EARLYOOM_PREFER:-^tensorfold|VLLM|^vllm|llama-server|^ollama}"
 # The baseline disables swap by default (pinned GPU memory + swap = fatal thrash
 # on a 121 GiB unified pool). Set WITH_SWAP=1 to re-enable swap as a swap file.
 # Useful for CPU-heavy workloads that don't pin large GPU buffers.
@@ -504,26 +505,14 @@ fi
 # Optional, OFF BY DEFAULT.
 #
 # OOM policy is deliberately excluded from the baseline: it kills processes, and
-# the correct victim depends on what you actually serve. Enabling it without a
-# --prefer pattern makes earlyoom fall back to killing the LARGEST process, which
-# is strictly worse than leaving it alone -- you lose the kernel's predictability
-# and keep the surprise. So this refuses to install until you name your engine.
+# the correct victim depends on what you actually serve. A default pattern
+# covers the common engines (tensorfold, vLLM, llama-server, Ollama) so
+# WITH_EARLYOOM=1 works without extra flags. Override EARLYOOM_PREFER when
+# your engine has a different process name.
 # ---------------------------------------------------------------------------
 if [ "$WITH_EARLYOOM" = "1" ]; then
   log "== optional: earlyoom (WITH_EARLYOOM=1) =="
-  if [ -z "$EARLYOOM_PREFER" ]; then
-    log "  ERROR: EARLYOOM_PREFER is required. There is no safe default:"
-    log "         it must name the process that actually serves on THIS node."
-    log ""
-    log "         Find the real name (comm truncates at 15 chars; image and"
-    log "         project names are NOT reliable indicators of argv0):"
-    log "           docker exec <container> ps -eo comm,rss --sort=-rss | head"
-    log ""
-    log "         Then re-run, e.g.:"
-    log "           sudo WITH_EARLYOOM=1 EARLYOOM_PREFER='^tensorfold' ./setup.sh"
-    log "           sudo WITH_EARLYOOM=1 EARLYOOM_PREFER='^VLLM|^vllm'  ./setup.sh"
-    exit 1
-  fi
+  log "  prefer pattern: $EARLYOOM_PREFER"
 
   # A pattern that matches nothing is worse than no earlyoom at all: it looks
   # like protection and silently degrades to kill-the-largest. This is the most
