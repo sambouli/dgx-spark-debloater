@@ -57,13 +57,24 @@ done
 if [ "$DRY" = 0 ]; then systemctl daemon-reload; fi
 log "  NOTE: restoring the previous LimitMEMLOCK needs 'systemctl restart docker'"
 log "        (read at process start). Vendor override files were not modified."
-for f in /etc/sysctl.d/99-inference-node.conf /etc/security/limits.d/99-inference-node.conf; do
+for f in /etc/sysctl.d/99-inference-node.conf /etc/security/limits.d/99-inference-node.conf \
+         /etc/sysctl.d/60-panic.conf /etc/systemd/system.conf.d/zz-inference-node-watchdog.conf; do
   if [ -f "$f" ]; then
     log "  rm $f"
     run rm -f "$f"
   fi
 done
 run sysctl --system
+
+log "== crash recovery =="
+# Removing the drop-in is not enough: RuntimeWatchdogSec is already live in PID1.
+# Re-exec restores the stock 'off' without stopping any service.
+if [ ! -f /etc/systemd/system.conf.d/zz-inference-node-watchdog.conf ]; then
+  log "  watchdog drop-in gone; re-executing systemd to stop petting /dev/watchdog0"
+  run systemctl daemon-reexec
+fi
+log "  NOTE: kernel.panic/panic_on_oops return to the distro default on 'sysctl --system'."
+log "        That default is 0 on some images -- an oops will wedge the box again."
 
 log "== swap =="
 if grep -qE '^#[[:space:]]*/swap\.img' /etc/fstab 2>/dev/null; then

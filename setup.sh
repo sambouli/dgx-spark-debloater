@@ -200,7 +200,7 @@ MASKED=(
 )
 
 # ---------------------------------------------------------------------------
-log "== 1/6  disabling units =="
+log "== 1/7  disabling units =="
 for u in "${DISABLED[@]}"; do
   state=$(systemctl is-enabled "$u" 2>&1 || true)
   # 'not-found' / 'bad' / 'error' mean the unit does not exist on this box
@@ -214,7 +214,7 @@ for u in "${DISABLED[@]}"; do
   esac
 done
 
-log "== 2/6  masking units =="
+log "== 2/7  masking units =="
 for u in "${MASKED[@]}"; do
   state=$(systemctl is-enabled "$u" 2>&1 || true)
   case "$state" in not-found|bad|error|unknown) continue ;; esac
@@ -223,7 +223,7 @@ for u in "${MASKED[@]}"; do
   run systemctl mask "$u"
 done
 
-log "== 3/6  headless boot target =="
+log "== 3/7  headless boot target =="
 cur=$(systemctl get-default)
 if [ "$cur" != "multi-user.target" ]; then
   log "  get-default: $cur -> multi-user.target"
@@ -233,7 +233,7 @@ else
   log "  already multi-user.target"
 fi
 
-log "== 4/6  swap off =="
+log "== 4/7  swap off =="
 if [ -e /swap.img ]; then
   log "  swapoff + remove /swap.img"
   run swapoff -a
@@ -251,7 +251,7 @@ if grep -qE '^[^#].*[[:space:]]swap[[:space:]]' /etc/fstab; then
   fi
 fi
 
-log "== 5/6  transparent huge pages: never =="
+log "== 5/7  transparent huge pages: never =="
 if [ -w /sys/kernel/mm/transparent_hugepage/enabled ]; then
   echo never > /sys/kernel/mm/transparent_hugepage/enabled
 fi
@@ -274,7 +274,7 @@ EOF
 fi
 log "  THP: $(cat /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null)"
 
-log "== 6/6  kernel tuning: sysctls + resource limits =="
+log "== 6/7  kernel tuning: sysctls + resource limits =="
 if [ ! -f /etc/sysctl.d/99-inference-node.conf ] || [ "$DRY" = 0 ]; then
   run tee /etc/sysctl.d/99-inference-node.conf >/dev/null <<'EOF'
 # Inference node: large pinned allocations, no background compaction churn.
@@ -364,6 +364,105 @@ if [ "$DRY" = 0 ]; then
       log "    $svc: LimitMEMLOCK=infinity (live)"
     fi
   done
+fi
+
+# ---------------------------------------------------------------------------
+log "== 7/7  crash recovery: reset instead of wedging =="
+# Two INDEPENDENT mechanisms. Writing only one of them leaves a real hole,
+# because they cover different failures -- the same class of mistake as
+# limits.d vs the systemd drop-in above.
+#
+#   panic_on_oops=1  A kernel fault (data abort, BUG, a bad dereference in an
+#                    out-of-tree module) becomes a panic, then reboots after
+#                    kernel.panic seconds. The stock value on several images is
+#                    0, which merely kills the offending task and leaves the box
+#                    to die slowly: RCU stalls, no sshd, no console, and only a
+#                    power cycle brings it back. Observed on a GB10 where a
+#                    vendor module took a bad pointer: the node was unreachable
+#                    for 11 minutes and lost everything that was resident.
+#
+#   RuntimeWatchdogSec  systemd pets the SoC watchdog (/dev/watchdog0, sbsa_gwdt
+#                    here) every half interval. If PID1 itself stops being
+#                    scheduled -- a genuine hard lockup, where no oops is ever
+#                    printed -- the hardware resets the box. panic_on_oops cannot
+#                    cover that case because the panic path never runs.
+#
+# Neither one saves your work. Both turn "unreachable until someone drives over
+# and holds the power button" into "back in ~3 minutes", which is the only thing
+# that matters on a headless node.
+if [ ! -f /etc/sysctl.d/60-panic.conf ] || [ "$DRY" = 0 ]; then
+  run tee /etc/sysctl.d/60-panic.conf >/dev/null <<'EOF'
+# Headless node: an oops must reboot the box, not leave it wedged.
+# See sysctl.md, "Crash recovery", for the reasoning per value.
+kernel.panic = 10
+kernel.panic_on_oops = 1
+# Do NOT panic on a hung task: a D-state task is normal while tens of GiB of
+# weights stream in, so this only decides when to WARN. Panicking here would
+# reboot a healthy node mid-load.
+kernel.hung_task_panic = 0
+kernel.hung_task_timeout_secs = 600
+EOF
+fi
+
+# /etc/systemd/system.conf.d uses the same last-writer-wins merge as any other
+# drop-in directory, so a zz- name is used deliberately: a vendor 50-*.conf must
+# not be able to override the watchdog back to off.
+if [ -e /dev/watchdog0 ]; then
+  # Capture this BEFORE writing the new drop-in, or the migration check below
+  # sees the file it just wrote and always skips.
+  wd_dropin=/etc/systemd/system.conf.d/zz-inference-node-watchdog.conf
+  wd_had_dropin=0; [ -f "$wd_dropin" ] && wd_had_dropin=1
+  if [ "$wd_had_dropin" = 0 ] || [ "$DRY" = 0 ]; then
+    log "    write $wd_dropin"
+    if [ "$DRY" = 0 ]; then
+      mkdir -p /etc/systemd/system.conf.d
+      cat > "$wd_dropin" <<'EOF'
+# Managed by dgx-spark-debloater. Pet the SoC watchdog; a locked-up box resets
+# itself instead of waiting for a human. See sysctl.md, "Crash recovery".
+[Manager]
+RuntimeWatchdogSec=180s
+EOF
+    else
+      echo "  [dry] write zz-inference-node-watchdog.conf (RuntimeWatchdogSec=180s)"
+    fi
+  fi
+  # Migrate an earlier name this repo used, so two drop-ins cannot disagree.
+  # Only remove it when it holds nothing but the [Manager] header and our key --
+  # anything else in there belongs to someone else.
+  legacy=/etc/systemd/system.conf.d/50-watchdog.conf
+  if [ -f "$legacy" ] && [ "$wd_had_dropin" = 0 ]; then
+    if [ "$(grep -cE '^[^#[:space:]]' "$legacy")" = "2" ] && grep -q '^RuntimeWatchdogSec' "$legacy"; then
+      log "    migrate $legacy -> zz-inference-node-watchdog.conf"
+      run rm -f "$legacy"
+    else
+      log "    NOTE: $legacy holds more than a lone RuntimeWatchdogSec; leaving it."
+    fi
+  fi
+else
+  log "  NOTE: no /dev/watchdog0 on this box -- no SoC watchdog to arm."
+  log "        panic_on_oops=1 still covers oopses; a hard lockup stays manual."
+fi
+
+if [ "$DRY" = 0 ]; then
+  sysctl --system >/dev/null 2>&1 || sysctl -p /etc/sysctl.d/60-panic.conf
+  # RuntimeWatchdogSec is a PID1 property: daemon-reload does not re-apply it,
+  # daemon-reexec does, and re-exec keeps every running service alive.
+  wd_state=$(cat /sys/class/watchdog/watchdog0/state 2>/dev/null)
+  if [ -e /dev/watchdog0 ] && [ "$wd_state" != "active" ]; then
+    log "    watchdog not armed yet, re-executing systemd"
+    systemctl daemon-reexec
+    sleep 1
+    wd_state=$(cat /sys/class/watchdog/watchdog0/state 2>/dev/null)
+  fi
+  log "  panic_on_oops=$(cat /proc/sys/kernel/panic_on_oops)  panic=$(cat /proc/sys/kernel/panic)"
+  if [ -e /dev/watchdog0 ]; then
+    if [ "$wd_state" = "active" ]; then
+      log "  watchdog: active, timeout $(cat /sys/class/watchdog/watchdog0/timeout 2>/dev/null)s"
+    else
+      log "  WARNING: watchdog is '${wd_state:-missing}', expected 'active'."
+      log "           Apply with: systemctl daemon-reexec   (or reboot)"
+    fi
+  fi
 fi
 
 # ---------------------------------------------------------------------------

@@ -21,7 +21,7 @@ out of scope, since they belong to your network rather than to this baseline.
 | File | What it covers |
 |---|---|
 | [`daemons.md`](daemons.md) | Every unit disabled or masked, with why |
-| [`sysctl.md`](sysctl.md) | VM / network sysctls and the reasoning per value |
+| [`sysctl.md`](sysctl.md) | VM / network sysctls, crash recovery, and the reasoning per value |
 | [`limits-and-swap.md`](limits-and-swap.md) | memlock, nofile, swap policy, THP |
 | [`setup.sh`](setup.sh) | Idempotent script applying all of the above |
 | [`teardown.sh`](teardown.sh) | Reverses everything in `setup.sh` |
@@ -49,6 +49,11 @@ only a power cycle recovers it. Swap is disabled at the source rather than manag
 **memlock unlimited.** RDMA queue pairs must be pinned; without `memlock unlimited` plus
 `IPC_LOCK`, registration fails deep into startup with a confusing error. Set via
 `limits.d`, and `--ulimit memlock=-1` in the container.
+
+**Crash recovery.** A headless box that oopses and wedges needs a human with physical access.
+`panic_on_oops=1` turns a kernel fault into a reboot, and `RuntimeWatchdogSec` covers the harder
+case where PID1 itself stops running and no oops is ever printed. See
+[`sysctl.md`](sysctl.md#crash-recovery) for why these are two mechanisms and not one.
 
 ## Scope and honesty
 
@@ -234,4 +239,30 @@ swapon --show                                          # empty
 cat /proc/sys/vm/compaction_proactiveness              # 0
 cat /proc/sys/vm/min_free_kbytes                       # 1048576
 prlimit -p 1 --memlock 2>/dev/null || ulimit -l        # unlimited
+# crash recovery
+cat /proc/sys/kernel/panic_on_oops                     # 1
+cat /proc/sys/kernel/panic                             # 10
+cat /sys/class/watchdog/watchdog0/state                # active
+systemctl show -p RuntimeWatchdogUSec                  # 3min
 ```
+
+## Testing that crash recovery actually works
+
+Do not take the two settings on faith — prove the reboot path once, on a box you can afford to
+lose for three minutes:
+
+```bash
+# expects a panic, then a reboot ~10 s later, with no manual intervention
+sudo sh -c 'echo c > /proc/sysrq-trigger'
+```
+
+`sysrq-trigger=c` forces a crash through the same path a real oops takes, so this exercises
+`panic_on_oops` → `kernel.panic` → reset. When the box comes back, `last reboot` should show a
+boot a few minutes ago and `journalctl -b -1` should hold the panic.
+
+To exercise the watchdog instead (the hard-lockup path, where no oops is printed), you need a
+hang the panic path cannot see. Treat a watchdog reset as verified only if the box comes back
+**without** a panic in `journalctl -b -1` — no panic plus a fresh boot means the hardware did it.
+
+If the box comes back but `watchdog0/state` reads `inactive`, `RuntimeWatchdogSec` did not take
+effect — run `systemctl daemon-reexec` and check again.
